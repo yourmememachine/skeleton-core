@@ -69,23 +69,71 @@ test("a stale lock file is broken, not waited on", async () => {
   await writeFile(lock, "999999\n", "utf8");
   const longAgo = new Date(Date.now() - 60_000); // older than the 10s stale limit
   await utimes(lock, longAgo, longAgo);
-  await store.save([{ id: 7 }]); // would throw after 25 attempts if the stale lock were honoured
+  await store.save([{ id: 7 }]); // would throw after the wait budget if the stale lock were honoured
   assert.deepEqual(await store.all(), [{ id: 7 }]);
   await assert.rejects(() => stat(lock), /ENOENT/); // lock released afterwards
 });
 
-test("release never removes a lock another owner has taken over", async () => {
+test("a lock taken over mid-hold aborts the write and leaves the new owner's lock untouched", async () => {
   const { store, file } = await tempStore();
+  await store.save([{ id: 1 }]);
   const lock = `${file}.lock`;
   const foreign = "424242:0:foreign-owner-token";
-  await store.mutate(async (all) => {
-    // Mid-hold, a peer judges our lock stale, breaks it, and takes a
-    // lock of its own — same path, different ownership token.
-    await writeFile(lock, `${foreign}\n`, "utf8");
-    return all;
-  });
-  // Our release must have left the peer's live lock untouched.
+  await assert.rejects(
+    () =>
+      store.mutate(async (all) => {
+        // Mid-hold, a peer judges our lock stale, breaks it, and takes
+        // a lock of its own — same path, different ownership token.
+        await writeFile(lock, `${foreign}\n`, "utf8");
+        return [...all, { id: 2 }];
+      }),
+    /store lock .* was lost during the write/,
+  );
+  // The aborted write never landed: the file still holds the old data.
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")) as unknown, [{ id: 1 }]);
+  // And our release left the peer's live lock untouched.
   assert.equal((await readFile(lock, "utf8")).trim(), foreign);
+});
+
+test("a foreign rewrite with identical size and forced identical mtime is still detected", async () => {
+  const { store, file } = await tempStore();
+  await store.save([{ id: 1 }]);
+  // Pin the file's mtime to a whole-millisecond instant BEFORE the
+  // first read caches the stamp, so the forced value below reproduces
+  // the cached mtime exactly (utimes cannot carry sub-ms fractions).
+  const pinned = new Date(1_700_000_000_000);
+  await utimes(file, pinned, pinned);
+  assert.deepEqual(await store.all(), [{ id: 1 }]); // cache the stamp
+  const before = await stat(file);
+  assert.equal(before.mtimeMs, 1_700_000_000_000);
+  // Another process rewrites the file in place with different records
+  // of exactly the same byte length, then forces the modification
+  // time back to the pinned instant. Size and mtime now match the
+  // cached stamp exactly — but change time cannot be set from user
+  // space, so the next read must still notice and reload.
+  const replacement = JSON.stringify([{ id: 9 }], null, 2) + "\n";
+  assert.equal(replacement.length, (JSON.stringify([{ id: 1 }], null, 2) + "\n").length);
+  await writeFile(file, replacement, "utf8");
+  await utimes(file, pinned, pinned);
+  const after = await stat(file);
+  assert.equal(after.size, before.size);
+  assert.equal(after.mtimeMs, before.mtimeMs);
+  assert.deepEqual(await store.all(), [{ id: 9 }]);
+});
+
+test("sustained interleaved appends from two instances lose no records", async () => {
+  const { file } = await tempStore();
+  const a = new JsonStore<{ id: number }>(file);
+  const b = new JsonStore<{ id: number }>(file);
+  const appends: Array<Promise<unknown>> = [];
+  for (let i = 0; i < 30; i++) {
+    appends.push(a.mutate((all) => [...all, { id: i }]));
+    appends.push(b.mutate((all) => [...all, { id: 1000 + i }]));
+  }
+  await Promise.all(appends);
+  const final = await new JsonStore<{ id: number }>(file).all();
+  assert.equal(final.length, 60);
+  assert.equal(new Set(final.map((r) => r.id)).size, 60);
 });
 
 test("clear empties the store and persists the empty array", async () => {

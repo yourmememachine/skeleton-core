@@ -190,3 +190,43 @@ Verification: `npm test` — **63 tests, 63 pass, 0 fail** (was 33;
 parsing and run paths, a new HTTP transport suite, API contract
 assertions, CLI contract/exit-code tests, both-directions live
 cross-app sharing, and a boot test of the real API `main.ts`).
+
+## Store hardening + second domain (2026-11-27)
+
+An outside judging review pushed on three things: the store cache's
+(mtime, size) stamp, the lock's stale-break behaviour under a
+legitimately long hold, and whether reuse was proven beyond one
+domain. What changed, all in the core or as new apps — no app logic
+was touched:
+
+- **Store stamp** is now inode + change time + mtime + size. A
+  rewrite that forces the mtime back and keeps the byte length
+  identical is still detected, because change time cannot be set
+  from user space and every store write lands by rename (new inode).
+  Regression test: "a foreign rewrite with identical size and forced
+  identical mtime is still detected".
+- **Lock takeover aborts the displaced write.** The store re-checks
+  lock ownership immediately before the rename; a write whose lock
+  was broken as stale and re-taken mid-hold throws instead of
+  committing over the new owner's work. (This replaced the older
+  contract, which only guaranteed the displaced holder's *release*
+  would not delete the new owner's lock.) The lock wait is now a
+  time budget (8 s, below the 10 s stale horizon) instead of a fixed
+  attempt count, which starved under bursts of queued writers.
+  Tests: rewritten takeover test, plus a 60-append two-instance
+  stress test next to the existing 20-append one.
+- **Second domain**: `app-three-notes/` — a notes CLI (add, list,
+  get, search, remove) with its own service and validation, built
+  only on the core's infrastructure exports. The core did not change
+  for it. Its suite includes a file-isolation test: with STORE_FILE
+  pointing at a tasks file, the notes app still writes only its own
+  notes file and leaves the tasks file byte-identical.
+- **One-command demo**: `npm run demo` (scripts/demo.sh) builds,
+  boots the API on a scratch port with a throwaway file, and asserts
+  the cross-app sharing, the notes domain, and the 400-on-invalid
+  claim end-to-end.
+- **KIRO-EVIDENCE.md** added: the steering → spec → hooks → defect
+  chain → requirement-to-test traceability, auditable from the repo.
+
+Verification: `npm test` — **69 tests, 69 pass, 0 fail** (was 63;
++2 store, +4 notes) and `npm run demo` — DEMO PASS.

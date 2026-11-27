@@ -11,8 +11,12 @@
 // stamp is re-checked and the contents reloaded if another process
 // rewrote them, so a change computed from stale in-memory records can
 // never clobber the other writer's newer ones. Reads are cached, keyed
-// on the file's (mtime, size) stamp, for the same reason. That is what
-// lets two skeleton apps share one data file with no integration code.
+// on the file's stamp — inode, change time, modification time and
+// size. Every write lands by rename, so a rewrite always arrives with
+// a new inode; and change time cannot be set from user space, so a
+// rewrite that forces the modification time back and keeps the size
+// identical still shows up in the stamp. That is what lets two
+// skeleton apps share one data file with no integration code.
 //
 // Two contracts callers must know:
 // - Snapshots, not references. Every array that crosses the store's
@@ -24,6 +28,11 @@
 //   work, and must never call save()/clear()/mutate() on the same
 //   store — nested writes are rejected immediately instead of
 //   deadlocking against the store's own lockfile.
+// - A hold that outlives the stale limit can lose its lock: a waiter
+//   may judge the lock abandoned, break it, and take its own. The
+//   store notices before committing — a write whose lock was taken
+//   over mid-hold aborts with an error instead of landing on top of
+//   the new owner's work. Retry the operation; never ignore the abort.
 // Deliberately boring beyond that: swap this one module when a real
 // database shows up.
 
@@ -34,8 +43,16 @@ import { dirname } from "node:path";
 
 /** A lock older than this is treated as abandoned (its holder crashed). */
 const LOCK_STALE_MS = 10_000;
-/** How many times a writer retries the lock before giving up. */
-const LOCK_ATTEMPTS = 25;
+/**
+ * How long a writer waits for the lock before giving up. A time
+ * budget, not an attempt count: under a burst of queued writers each
+ * hold is short, so what a waiter needs is patience proportional to
+ * the queue, and a fixed attempt count starves exactly then. Kept
+ * below the stale horizon: a waiter gives up while the holder's lock
+ * still counts as live, so giving up never turns into breaking a
+ * lock that was only ever queued behind.
+ */
+const LOCK_WAIT_MS = 8_000;
 /** Backoff between lock attempts: 20–50 ms, jittered. */
 const LOCK_RETRY_MIN_MS = 20;
 const LOCK_RETRY_SPREAD_MS = 30;
@@ -43,6 +60,8 @@ const LOCK_RETRY_SPREAD_MS = 30;
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 interface FileStamp {
+  ino: number;
+  ctimeMs: number;
   mtimeMs: number;
   size: number;
 }
@@ -58,6 +77,8 @@ export class JsonStore<T> {
    * lockfile, as they should.
    */
   private readonly writeContext = new AsyncLocalStorage<boolean>();
+  /** Ownership token of the lock this instance currently holds, if any. */
+  private heldToken: string | null = null;
 
   constructor(private readonly filePath: string) {}
 
@@ -124,14 +145,42 @@ export class JsonStore<T> {
   private async writeAll(records: T[]): Promise<void> {
     const tmp = `${this.filePath}.tmp`;
     await writeFile(tmp, JSON.stringify(records, null, 2) + "\n", "utf8");
-    // Stamp the temp file BEFORE the rename and adopt that stamp for
-    // the cached copy: a rewrite by another process landing after our
-    // rename then has a different stamp, so the cache can never adopt
-    // a foreign write's stamp for our own contents.
     const tmpStat = await stat(tmp);
+    // Commit only while the lock is still ours. If a waiter judged
+    // our hold stale, broke the lock and took its own, landing this
+    // rename could clobber the new owner's write — abort instead and
+    // let the caller retry the whole operation.
+    const lockPath = `${this.filePath}.lock`;
+    let held: string | null = null;
+    try {
+      held = (await readFile(lockPath, "utf8")).trim();
+    } catch {
+      held = null;
+    }
+    if (this.heldToken === null || held !== this.heldToken) {
+      // The temp path is shared with the new lock owner, who may be
+      // mid-write with it — leave it; the next locked writer replaces
+      // it. Abandoning our rename is the whole fix.
+      throw new Error(
+        `JsonStore: store lock ${lockPath} was lost during the write (the hold outlived the stale limit and another process took the lock over) — the write was aborted rather than risk clobbering a concurrent writer; retry the operation`,
+      );
+    }
     await rename(tmp, this.filePath);
     this.records = structuredClone(records);
-    this.loadedStamp = { mtimeMs: tmpStat.mtimeMs, size: tmpStat.size };
+    // Adopt the stamp of the file now at the target path — but only
+    // when it is provably the file we just renamed there (same
+    // inode). A foreign write landing after our rename has a
+    // different stamp, so the cache can never adopt a foreign write's
+    // stamp for our own contents; in that case force a reload.
+    try {
+      const landed = await stat(this.filePath);
+      this.loadedStamp =
+        landed.ino === tmpStat.ino
+          ? { ino: landed.ino, ctimeMs: landed.ctimeMs, mtimeMs: landed.mtimeMs, size: landed.size }
+          : null;
+    } catch {
+      this.loadedStamp = null;
+    }
   }
 
   private async withLock<R>(fn: () => Promise<R>): Promise<R> {
@@ -142,9 +191,11 @@ export class JsonStore<T> {
     }
     await mkdir(dirname(this.filePath), { recursive: true });
     const token = await this.acquireLock();
+    this.heldToken = token;
     try {
       return await fn();
     } finally {
+      this.heldToken = null;
       await this.releaseLock(token);
     }
   }
@@ -158,7 +209,8 @@ export class JsonStore<T> {
   private async acquireLock(): Promise<string> {
     const lockPath = `${this.filePath}.lock`;
     const token = `${process.pid}:${Date.now()}:${randomUUID()}`;
-    for (let attempt = 1; attempt <= LOCK_ATTEMPTS; attempt++) {
+    const deadline = Date.now() + LOCK_WAIT_MS;
+    for (;;) {
       try {
         await writeFile(lockPath, `${token}\n`, { flag: "wx" });
         return token;
@@ -167,6 +219,7 @@ export class JsonStore<T> {
       }
       // Someone holds the lock. Break it if it looks abandoned — the
       // holder may have crashed between acquiring and releasing.
+      let brokeStale = false;
       try {
         const held = await stat(lockPath);
         if (Date.now() - held.mtimeMs > LOCK_STALE_MS) {
@@ -181,16 +234,17 @@ export class JsonStore<T> {
           } catch {
             // Another waiter moved it first — either way it is gone.
           }
-          continue;
+          brokeStale = true;
         }
       } catch {
-        continue; // the holder released it mid-check — retry at once
+        brokeStale = true; // the holder released it mid-check — retry at once
       }
-      if (attempt === LOCK_ATTEMPTS) break;
+      if (brokeStale) continue;
+      if (Date.now() >= deadline) break;
       await delay(LOCK_RETRY_MIN_MS + Math.random() * LOCK_RETRY_SPREAD_MS);
     }
     throw new Error(
-      `Could not acquire store lock ${lockPath} after ${LOCK_ATTEMPTS} attempts — another process is holding it; if that process crashed, its lock is broken automatically once it is ${LOCK_STALE_MS / 1000}s old, so retrying is safe`,
+      `Could not acquire store lock ${lockPath} after ${LOCK_WAIT_MS / 1000}s of waiting — another process is holding it; if that process crashed, its lock is broken automatically once it is ${LOCK_STALE_MS / 1000}s old, so retrying is safe`,
     );
   }
 
@@ -213,7 +267,7 @@ export class JsonStore<T> {
   private async stamp(): Promise<FileStamp | null> {
     try {
       const s = await stat(this.filePath);
-      return { mtimeMs: s.mtimeMs, size: s.size };
+      return { ino: s.ino, ctimeMs: s.ctimeMs, mtimeMs: s.mtimeMs, size: s.size };
     } catch {
       return null;
     }
@@ -222,5 +276,5 @@ export class JsonStore<T> {
 
 function sameStamp(a: FileStamp | null, b: FileStamp | null): boolean {
   if (a === null || b === null) return a === b;
-  return a.mtimeMs === b.mtimeMs && a.size === b.size;
+  return a.ino === b.ino && a.ctimeMs === b.ctimeMs && a.mtimeMs === b.mtimeMs && a.size === b.size;
 }

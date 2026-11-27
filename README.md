@@ -6,22 +6,41 @@ Every small service project starts by re-writing the same bones:
 config loading, logging, error handling, a data layer, an HTTP layer.
 Skeleton Core writes those bones **once**, properly — a lean TypeScript
 core you can read in one sitting — and then proves the skeleton carries
-real weight by standing **two different applications** on it:
+real weight by standing **three applications** on it:
 
 - **`app-one-api/`** — a REST API (routes, JSON, status codes).
 - **`app-two-cli/`** — a terminal task manager (commands, flags, exit codes).
+- **`app-three-notes/`** — a notes CLI: a *different domain* (no task
+  code at all) standing on the same infrastructure, added without
+  changing the core.
 
-Both apps drive the *same* domain service over the *same* data file.
-Neither contains any business logic. Point them at one `STORE_FILE` and
-they share data live, in both directions, with zero integration code —
-that is the whole argument of the skeleton, demonstrated instead of claimed.
+The two task apps drive the *same* domain service over the *same* data
+file; neither contains any business logic. Point them at one
+`STORE_FILE` and they share data live, in both directions, with zero
+integration code — that is the whole argument of the skeleton,
+demonstrated instead of claimed. The notes app makes the second half
+of the argument: the reuse is in the infrastructure, not the domain.
+
+## Who this is for
+
+Solo developers and small teams starting a Node service or tool who
+would otherwise copy last project's plumbing — or pull in a framework
+whose magic they then have to learn. The skeleton is the middle path:
+the bones a real service needs (validated config, structured logs,
+typed errors, a store that survives two processes sharing it, HTTP and
+CLI transports) with **no dependency injection container, no ORM, no
+decorators** — every module does one job and can be read in minutes.
+Take it when you want a starting point you fully understand; swap the
+one store module when a real database shows up.
 
 ## Quickstart
 
 ```bash
 npm install
 npm run build        # tsc → dist/
-npm test             # 63 tests: core units + both apps' integration tests
+npm test             # 69 tests: core units + all three apps' integration tests
+npm run demo         # one-command proof: builds, boots the API, drives it
+                     # with both CLIs against one shared file, asserts every claim
 
 # App 1 — the API (terminal 1)
 PORT=3000 npm run start:api
@@ -53,7 +72,7 @@ path so both apps point at the same file.
 | `config.ts` | Env config, validated once at startup, fail-fast messages. |
 | `logger.ts` | Structured JSON logging behind a swappable interface. |
 | `errors.ts` | `AppError` / `NotFoundError` / `ValidationError` — errors as values at boundaries. |
-| `store.ts` | JSON-file store: lockfile-serialised atomic writes, mtime-keyed cache so another process's writes are picked up live. |
+| `store.ts` | JSON-file store: lockfile-serialised atomic writes; cache keyed on the file's stamp (inode, change time, mtime, size) so another process's writes are picked up live — even one that forces the mtime back. A write whose lock is taken over mid-hold aborts rather than clobbering the new owner. |
 | `tasks.ts` | The domain service: the task model + all validation, shared by both apps. |
 | `http.ts` | Router on `node:http` — patterns with `:params`, JSON in/out, error→status mapping. |
 | `cli.ts` | argv parsing, subcommand dispatch, error→exit-code mapping. |
@@ -69,14 +88,21 @@ codes. Add a third transport tomorrow and the core does not change.
 Sharing one store file between the API and the CLI is safe by design:
 
 - **Writes are serialised by a lockfile.** Every write runs under an
-  exclusive `<store>.lock` (created with `wx`, retried with a small
-  jittered backoff, and broken if it is more than ~10 s old — a crashed
-  writer never wedges the store). Inside the lock the write is still
-  the atomic temp-file-then-rename, and read-modify-write operations
-  reload first if the file changed, so two processes cannot lose each
-  other's updates.
-- **Reads never lock.** They use the mtime-keyed cache: another
-  process's committed write is picked up on the next read.
+  exclusive `<store>.lock` (created with `wx`, waited on with a small
+  jittered backoff under a time budget, and broken if it is more than
+  ~10 s old — a crashed writer never wedges the store). Inside the
+  lock the write is still the atomic temp-file-then-rename, and
+  read-modify-write operations reload first if the file changed, so
+  two processes cannot lose each other's updates. If a hold ever
+  outlives the stale limit and the lock is taken over, the displaced
+  write **aborts with an error** instead of landing on top of the new
+  owner's work — that contract is covered by a dedicated test.
+- **Reads never lock.** They use the stamp-keyed cache (inode, change
+  time, modification time, size): another process's committed write
+  is picked up on the next read, and a rewrite crafted to keep the
+  same size and force the same mtime is still caught, because change
+  time cannot be forged from user space. Also covered by a dedicated
+  test.
 - **IDs differ by transport, on purpose.** The API addresses tasks by
   their full UUID (`GET /tasks/<uuid>`); the CLI also accepts the
   8-character prefixes it prints, because humans copy those. Prefix
@@ -108,7 +134,9 @@ the first live run of both apps together exposed that the store's
 in-memory cache hid the other process's writes. The fix — keying the
 cache on the file's mtime — went into the spec's design notes and the
 store module, with a regression test, instead of becoming a workaround
-in one of the apps.
+in one of the apps. `KIRO-EVIDENCE.md` traces the whole chain —
+steering → spec → hooks → that defect and its fix → the tests that
+cover each requirement.
 
 ## Layout
 
@@ -116,7 +144,9 @@ in one of the apps.
 .kiro/            steering, specs, hooks (required at repo root)
 skeleton-core/    the template: src/ + test/
 app-one-api/      proof app 1: REST API (src/app.ts router, src/main.ts wiring)
-app-two-cli/      proof app 2: CLI
+app-two-cli/      proof app 2: task CLI
+app-three-notes/  proof app 3: notes CLI — a second domain on the same core
+scripts/          demo.sh — the one-command evaluation demo (npm run demo)
 ```
 
 ## Licence
