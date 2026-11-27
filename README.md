@@ -160,7 +160,8 @@ the first live run of both apps together exposed that the store's
 in-memory cache hid the other process's writes. The fix — keying the
 cache on the file's mtime — went into the spec's design notes and the
 store module, with a regression test, instead of becoming a workaround
-in one of the apps. `KIRO-EVIDENCE.md` traces the whole chain —
+in one of the apps. (That stamp has since been strengthened to the
+four-part key described under Concurrency.) `KIRO-EVIDENCE.md` traces the whole chain —
 steering → spec → hooks → that defect and its fix → the tests that
 cover each requirement.
 

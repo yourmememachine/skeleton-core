@@ -6,3 +6,5 @@
 4. Proof apps: app-one-api exposes a small resource CRUD over the HTTP transport; app-two-cli manages the same resource model from the terminal.
 5. Tests: unit tests for the core modules; integration and contract tests per app.
 6. Concurrency: two processes sharing one store file must not lose writes or corrupt the file — writes serialise across processes, a crashed writer must not wedge the file, and callers can never mutate stored state through a returned reference.
+
+**Amendment (2026-11-27, after the original build):** a third proof app was added beyond requirement 4 — `app-three-notes`, a notes CLI in a *different domain* from tasks, built only on the core's infrastructure to test whether the reuse survives a domain the spec never mentioned. The store was hardened in the same round (four-part cache stamp; a write whose lock is taken over mid-hold aborts). The design document was updated alongside; this amendment records the change rather than rewriting the original requirements.
