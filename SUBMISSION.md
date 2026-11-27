@@ -4,7 +4,7 @@
 Skeleton Core
 
 ## Tagline
-One lean TypeScript skeleton, three working apps — a REST API and a CLI that share the same core, the same data, and zero integration code, plus a second domain (notes) proving the reuse is in the infrastructure.
+One TypeScript skeleton, three apps — a REST API and a CLI sharing one core, one data file, zero integration code — plus a notes app, a second domain proving the reuse is in the infrastructure. *(Shortened from the fuller draft to fit Devpost's 200-character elevator-pitch limit.)*
 
 ## Category
 Skeleton Crew
