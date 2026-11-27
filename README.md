@@ -33,6 +33,32 @@ decorators** — every module does one job and can be read in minutes.
 Take it when you want a starting point you fully understand; swap the
 one store module when a real database shows up.
 
+## The production path (what is deliberately not here)
+
+A skeleton's job is the bones, not the whole body. The concerns a
+production service adds are absent **on purpose**, and each has a
+marked seam where it plugs in — no core redesign needed:
+
+- **A real database** — the domain services depend only on the
+  store's shape (`all` / `save` / `clear` / `mutate`). Implement those
+  four methods over your database and `store.ts` is the only module
+  that changes; both transports and the services never notice.
+- **Auth** — the HTTP router is the single choke point every request
+  passes through, and the CLI reads the same validated config; an
+  auth check belongs in a wrapper around the router / at command
+  dispatch, fed by config, not scattered through handlers.
+- **Metrics and tracing** — the logger sits behind the `Logger`
+  interface (`createLogger` returns it; every module takes it as a
+  dependency). A metrics-emitting implementation drops in at wiring
+  time.
+- **Richer domains** — the two domains here (tasks, notes) are
+  deliberately minimal: they exist to prove the core carries weight,
+  not to be products. A real domain is a new service module plus a
+  transport wiring file, the same shape as `tasks.ts` and `notes.ts`.
+
+What the skeleton does not do is pretend these are solved. It keeps
+them out, names the seam, and keeps the bones readable.
+
 ## Quickstart
 
 ```bash
