@@ -1,17 +1,22 @@
 # Execution evidence — clean-clone run
 
 Recorded 2026-11-27 from a fresh clone of this repository's public
-remote, at commit `2885046183428fcd15044ea8dbeda9fae25c5cd3`, on a
-machine that had never checked the project out. No local state from
-the development checkout was used: the clone installed its own
+remote, at commit `5451e6570d912eed299a92c90f5247de9f11d308`, on a
+machine whose checkout had never run the project. No local state
+from the development checkout was used: the clone installed its own
 dependencies and ran everything itself.
+
+This file is committed immediately after the run it records. The
+only change between the recorded commit and the commit that adds
+this file is this file itself — no code, test, or configuration
+changed after the run.
 
 ## Commands and results
 
 ```
 $ git clone https://github.com/yourmememachine/skeleton-core.git
 $ git rev-parse HEAD
-2885046183428fcd15044ea8dbeda9fae25c5cd3
+5451e6570d912eed299a92c90f5247de9f11d308
 
 $ npm install --no-audit --no-fund
 added 3 packages
