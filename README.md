@@ -1,4 +1,4 @@
-# Skeleton Core — one lean foundation, two working apps
+# Skeleton Core — one lean foundation, three working apps
 
 **Kiroween 2026 · Skeleton Crew category.**
 
