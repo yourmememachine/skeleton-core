@@ -61,8 +61,8 @@ The chain a reviewer can follow:
 | 2. HTTP transport | `skeleton-core/test/http.test.ts`, `app-one-api/test/api.integration.test.ts` |
 | 3. CLI transport | `skeleton-core/test/cli.test.ts`, `app-two-cli/test/cli.integration.test.ts` |
 | 4. Proof apps on one resource model | both integration suites above, incl. the cross-app tests that share one file in both directions |
-| 5. Unit + integration + contract tests | the full suite: `npm test` — 69 tests |
-| 6. Concurrency: no lost writes, no corruption, no wedged file, no mutation through returned references | `skeleton-core/test/store.test.ts` — lock serialisation, stale-lock breaking, mid-hold takeover abort, forced-mtime rewrite detection, two concurrent-append stress tests, snapshot tests |
+| 5. Unit + integration + contract tests | the full suite: `npm test` — 70 tests |
+| 6. Concurrency: no lost writes, no corruption, no wedged file, no mutation through returned references | `skeleton-core/test/store.test.ts` — lock serialisation, lock never stolen (old-lock and live-lock refusal tests), mid-hold takeover abort, forced-mtime rewrite detection, two concurrent-append stress tests, snapshot tests (including snapshot-before-lock-wait) |
 
 Beyond the spec: `app-three-notes/` is a second domain (notes) built
 on the same core after the spec was complete, with its own

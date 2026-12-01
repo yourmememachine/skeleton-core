@@ -61,17 +61,21 @@ test("the lock serialises two instances writing one file", async () => {
   assert.deepEqual(order, ["a", "b"]);
 });
 
-test("a stale lock file is broken, not waited on", async () => {
-  const { store, file } = await tempStore();
+test("an old lock file is never stolen — the writer fails and the lock is left untouched", async () => {
+  const { file } = await tempStore();
   const { mkdir } = await import("node:fs/promises");
   await mkdir(dirname(file), { recursive: true });
   const lock = `${file}.lock`;
-  await writeFile(lock, "999999\n", "utf8");
-  const longAgo = new Date(Date.now() - 60_000); // older than the 10s stale limit
+  await writeFile(lock, "999999:0:crashed-owner\n", "utf8");
+  const longAgo = new Date(Date.now() - 60_000); // far older than any live hold
   await utimes(lock, longAgo, longAgo);
-  await store.save([{ id: 7 }]); // would throw after the wait budget if the stale lock were honoured
-  assert.deepEqual(await store.all(), [{ id: 7 }]);
-  await assert.rejects(() => stat(lock), /ENOENT/); // lock released afterwards
+  // A short wait budget keeps the test fast; the policy is the same:
+  // age alone never authorises taking another process's lock.
+  const store = new JsonStore<{ id: number }>(file, 300);
+  await assert.rejects(() => store.save([{ id: 7 }]), /Could not acquire store lock/);
+  // The foreign lock is exactly as it was left — never renamed or removed.
+  assert.equal((await readFile(lock, "utf8")).trim(), "999999:0:crashed-owner");
+  await assert.rejects(() => stat(file), /ENOENT/); // and nothing was written
 });
 
 test("a lock taken over mid-hold aborts the write and leaves the new owner's lock untouched", async () => {
@@ -82,8 +86,9 @@ test("a lock taken over mid-hold aborts the write and leaves the new owner's loc
   await assert.rejects(
     () =>
       store.mutate(async (all) => {
-        // Mid-hold, a peer judges our lock stale, breaks it, and takes
-        // a lock of its own — same path, different ownership token.
+        // Mid-hold, an external actor replaces our lock file — same
+        // path, different ownership token (e.g. an operator clearing
+        // what they believed was a dead lock).
         await writeFile(lock, `${foreign}\n`, "utf8");
         return [...all, { id: 2 }];
       }),
@@ -177,6 +182,20 @@ test("returned arrays are snapshots — mutating them cannot corrupt the store",
   assert.deepEqual(JSON.parse(await readFile(file, "utf8")) as unknown, [{ id: 5 }]);
 });
 
+test("save snapshots its input before the lock wait, not after", async () => {
+  const { store, file } = await tempStore();
+  const input = [{ id: 1 }];
+  // save() must capture the array before its first await: anything
+  // the caller does to the array after invoking save() — even before
+  // the returned promise settles — must never reach the file.
+  const pending = store.save(input);
+  (input[0] as { id: number }).id = 999;
+  input.push({ id: 2 });
+  await pending;
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")) as unknown, [{ id: 1 }]);
+  assert.deepEqual(await store.all(), [{ id: 1 }]);
+});
+
 test("a mutate callback that mutates its input then throws poisons nothing", async () => {
   const { store, file } = await tempStore();
   await store.save([{ id: 1 }]);
@@ -221,12 +240,13 @@ test("a nested write inside a mutate callback is rejected at once", async () => 
 });
 
 test("a fresh foreign lock is waited out, then given up on — not broken", async () => {
-  const { store, file } = await tempStore();
+  const { file } = await tempStore();
   const { mkdir } = await import("node:fs/promises");
   await mkdir(dirname(file), { recursive: true });
   const lock = `${file}.lock`;
   await writeFile(lock, "123456:0:live-owner\n", "utf8"); // fresh mtime: a live holder
+  const store = new JsonStore<{ id: number }>(file, 300); // short budget; same policy
   await assert.rejects(() => store.save([{ id: 1 }]), /Could not acquire store lock/);
-  // The live lock must still be there — only stale locks are broken.
+  // The live lock must still be there — locks are never broken by waiters.
   assert.equal((await readFile(lock, "utf8")).trim(), "123456:0:live-owner");
 });

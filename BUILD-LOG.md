@@ -230,3 +230,30 @@ was touched:
 
 Verification: `npm test` — **69 tests, 69 pass, 0 fail** (was 63;
 +2 store, +4 notes) and `npm run demo` — DEMO PASS.
+
+## 2026-11-30 — Store contract hardening (external review round)
+
+An external review of the submitted entry verified the code at the
+freeze commit and raised two store findings, both confirmed against
+the source before fixing:
+
+- **save() snapshot race**: the caller's array crossed an async lock
+  acquisition before being serialised, so mutating it after invoking
+  save() could change what landed. save() now snapshots its input
+  synchronously, before the first await; a regression test mutates
+  the input between invocation and settlement.
+- **Stale-lock stealing race**: breaking an old lock was a
+  check-then-rename on a pathname — not atomic, so it could move a
+  successor's fresh lock. Automatic stealing is removed entirely:
+  waiters fail after their budget with an error naming the lock
+  file, and manual removal (after confirming no writer is running)
+  is the documented recovery. The pre-commit ownership re-check and
+  mid-hold abort stay as the guard against external replacement.
+- Each write now stages into its own uniquely named temp file and
+  cleans it up on abort, instead of sharing one temp path.
+- Lock-wait budget is now an optional constructor parameter (default
+  unchanged at 8 s) so contention tests run in milliseconds.
+
+Verification: `npm test` — **70 tests, 70 pass, 0 fail** (69 + 1
+snapshot test; the stale-break test replaced by a never-stolen test)
+and `npm run demo` — DEMO PASS.

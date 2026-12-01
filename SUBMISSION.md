@@ -26,7 +26,7 @@ Every small service project starts by re-writing the same bones: config loading,
 
 **The demonstration that matters:** point both task apps at the same `STORE_FILE` and they share data live, in both directions — add a task in the terminal and it appears in the API; mark it done in the CLI and the API's filtered view changes; post through the API and the CLI lists it. The store's cache — keyed on the file's inode, change time, mtime and size — is what makes a second process's writes visible with no integration code and no database; it even catches a rewrite crafted to keep the same size and force the same mtime. Writers serialise on a token-verified lockfile, and a write whose lock is taken over mid-hold aborts instead of clobbering the new owner.
 
-69 automated tests cover the core units and all three apps end-to-end, including cross-app integration tests that share data in both directions, store stress tests (60 interleaved appends from two instances, zero lost), a forced-mtime rewrite detection test, and a test that the notes app never touches a neighbouring tasks file.
+70 automated tests cover the core units and all three apps end-to-end, including cross-app integration tests that share data in both directions, store stress tests (60 interleaved appends from two instances, zero lost), a forced-mtime rewrite detection test, and a test that the notes app never touches a neighbouring tasks file.
 
 **Evaluate it in one command:** `npm install && npm run demo` — it builds, boots the API, drives it with both CLIs against one shared file, and asserts every claim above. Or manually: `npm test`, then `npm run start:api` in one terminal and `npm run start:cli -- list` in a second. Node 20+.
 

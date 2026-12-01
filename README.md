@@ -64,7 +64,7 @@ them out, names the seam, and keeps the bones readable.
 ```bash
 npm install
 npm run build        # tsc → dist/
-npm test             # 69 tests: core units + all three apps' integration tests
+npm test             # 70 tests: core units + all three apps' integration tests
 npm run demo         # one-command proof: builds, boots the API, drives it
                      # with both CLIs against one shared file, asserts every claim
 
@@ -115,14 +115,22 @@ Sharing one store file between the API and the CLI is safe by design:
 
 - **Writes are serialised by a lockfile.** Every write runs under an
   exclusive `<store>.lock` (created with `wx`, waited on with a small
-  jittered backoff under a time budget, and broken if it is more than
-  ~10 s old — a crashed writer never wedges the store). Inside the
-  lock the write is still the atomic temp-file-then-rename, and
-  read-modify-write operations reload first if the file changed, so
-  two processes cannot lose each other's updates. If a hold ever
-  outlives the stale limit and the lock is taken over, the displaced
-  write **aborts with an error** instead of landing on top of the new
-  owner's work — that contract is covered by a dedicated test.
+  jittered backoff under an 8-second budget). The lock is never
+  stolen, however old it looks: pathname-based filesystem operations
+  cannot atomically prove that the lock a waiter inspected is the
+  lock it goes on to remove, so automatic stealing can always take a
+  successor's live lock by mistake. Instead, a writer whose budget
+  runs out fails with an error naming the lock file, and deleting
+  that file by hand — once no writer is running — is the recovery
+  path for a crashed writer's lock. Inside the lock, each write
+  stages into its own uniquely named temp file and renames over the
+  target, and read-modify-write operations reload first if the file
+  changed, so two processes cannot lose each other's updates. Before
+  committing, the writer re-checks that the lock is still its own:
+  if the lock file was removed or replaced externally mid-hold, the
+  write **aborts with an error** instead of landing on top of another
+  writer's work. Every part of that contract is covered by a
+  dedicated test.
 - **Reads never lock.** They use the stamp-keyed cache (inode, change
   time, modification time, size): another process's committed write
   is picked up on the next read, and a rewrite crafted to keep the

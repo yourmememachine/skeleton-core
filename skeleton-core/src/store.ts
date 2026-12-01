@@ -3,10 +3,16 @@
 // crash mid-write can never corrupt the data file, and every write runs
 // under an exclusive lockfile so two processes sharing the file (the
 // API and the CLI) serialise instead of losing each other's updates.
-// The lockfile carries an ownership token, and a holder only ever
-// removes a lock whose token is still its own — so if a lock is ever
-// broken as stale and re-acquired by another process, the first
-// holder's release cannot delete the new owner's live lock.
+// The lockfile carries an ownership token: a holder only ever
+// removes a lock whose token is still its own, and a write commits
+// only after re-checking that the lock is still its — if the lock
+// file was removed or replaced externally mid-hold, the write aborts
+// instead of landing on top of another writer's work. The store
+// never steals a lock, however old it looks: pathname-based
+// filesystem operations offer no atomic "remove the lock I inspected"
+// step, so check-then-remove can always be raced by a successor's
+// fresh lock. A waiter whose budget runs out fails with an error
+// that explains how to recover a genuinely abandoned lock by hand.
 // Read-modify-write goes through mutate(): inside the lock the file's
 // stamp is re-checked and the contents reloaded if another process
 // rewrote them, so a change computed from stale in-memory records can
@@ -28,11 +34,13 @@
 //   work, and must never call save()/clear()/mutate() on the same
 //   store — nested writes are rejected immediately instead of
 //   deadlocking against the store's own lockfile.
-// - A hold that outlives the stale limit can lose its lock: a waiter
-//   may judge the lock abandoned, break it, and take its own. The
-//   store notices before committing — a write whose lock was taken
-//   over mid-hold aborts with an error instead of landing on top of
-//   the new owner's work. Retry the operation; never ignore the abort.
+// - Locks are never stolen. A lock left behind by a crashed writer
+//   blocks other writers until their wait budget expires; they then
+//   fail with an error naming the lock file. Deleting that file by
+//   hand — after checking no writer is actually running — is the
+//   recovery path. If a lock file is removed or replaced externally
+//   while a write holds it, that write aborts before committing;
+//   retry the operation, never ignore the abort.
 // Deliberately boring beyond that: swap this one module when a real
 // database shows up.
 
@@ -41,16 +49,12 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
-/** A lock older than this is treated as abandoned (its holder crashed). */
-const LOCK_STALE_MS = 10_000;
 /**
- * How long a writer waits for the lock before giving up. A time
- * budget, not an attempt count: under a burst of queued writers each
- * hold is short, so what a waiter needs is patience proportional to
- * the queue, and a fixed attempt count starves exactly then. Kept
- * below the stale horizon: a waiter gives up while the holder's lock
- * still counts as live, so giving up never turns into breaking a
- * lock that was only ever queued behind.
+ * Default for how long a writer waits for the lock before giving
+ * up. A time budget, not an attempt count: under a burst of queued
+ * writers each hold is short, so what a waiter needs is patience
+ * proportional to the queue, and a fixed attempt count starves
+ * exactly then.
  */
 const LOCK_WAIT_MS = 8_000;
 /** Backoff between lock attempts: 20–50 ms, jittered. */
@@ -80,7 +84,15 @@ export class JsonStore<T> {
   /** Ownership token of the lock this instance currently holds, if any. */
   private heldToken: string | null = null;
 
-  constructor(private readonly filePath: string) {}
+  /**
+   * @param lockWaitMs How long a write waits for the lock before
+   * failing. The default suits real use; tests pass a short budget
+   * so lock-contention cases stay fast.
+   */
+  constructor(
+    private readonly filePath: string,
+    private readonly lockWaitMs: number = LOCK_WAIT_MS,
+  ) {}
 
   /** Load from disk; reloads if the file changed since the last load. */
   async all(): Promise<T[]> {
@@ -117,7 +129,11 @@ export class JsonStore<T> {
 
   /** Replace the whole contents and persist atomically, under the lock. */
   async save(records: T[]): Promise<void> {
-    await this.withLock(() => this.writeAll(records));
+    // Snapshot before the first await: the caller may mutate its
+    // array the moment save() returns a promise, while lock
+    // acquisition is still waiting — the snapshot is the contract.
+    const snapshot = structuredClone(records);
+    await this.withLock(() => this.writeAll(snapshot));
   }
 
   /** Empty the store and persist the empty array, under the lock. */
@@ -141,45 +157,53 @@ export class JsonStore<T> {
     });
   }
 
-  /** The atomic write itself: temp file, then rename over the target. */
+  /** The atomic write itself: private temp file, then rename over the target. */
   private async writeAll(records: T[]): Promise<void> {
-    const tmp = `${this.filePath}.tmp`;
-    await writeFile(tmp, JSON.stringify(records, null, 2) + "\n", "utf8");
-    const tmpStat = await stat(tmp);
-    // Commit only while the lock is still ours. If a waiter judged
-    // our hold stale, broke the lock and took its own, landing this
-    // rename could clobber the new owner's write — abort instead and
-    // let the caller retry the whole operation.
-    const lockPath = `${this.filePath}.lock`;
-    let held: string | null = null;
+    // Never persist a caller-owned reference, and never share a temp
+    // path: each write stages into a temp file only it can name, so
+    // an aborted write cleans up after itself and can never touch
+    // another writer's staging file.
+    const snapshot = structuredClone(records);
+    const tmp = `${this.filePath}.${randomUUID()}.tmp`;
     try {
-      held = (await readFile(lockPath, "utf8")).trim();
-    } catch {
-      held = null;
-    }
-    if (this.heldToken === null || held !== this.heldToken) {
-      // The temp path is shared with the new lock owner, who may be
-      // mid-write with it — leave it; the next locked writer replaces
-      // it. Abandoning our rename is the whole fix.
-      throw new Error(
-        `JsonStore: store lock ${lockPath} was lost during the write (the hold outlived the stale limit and another process took the lock over) — the write was aborted rather than risk clobbering a concurrent writer; retry the operation`,
-      );
-    }
-    await rename(tmp, this.filePath);
-    this.records = structuredClone(records);
-    // Adopt the stamp of the file now at the target path — but only
-    // when it is provably the file we just renamed there (same
-    // inode). A foreign write landing after our rename has a
-    // different stamp, so the cache can never adopt a foreign write's
-    // stamp for our own contents; in that case force a reload.
-    try {
-      const landed = await stat(this.filePath);
-      this.loadedStamp =
-        landed.ino === tmpStat.ino
-          ? { ino: landed.ino, ctimeMs: landed.ctimeMs, mtimeMs: landed.mtimeMs, size: landed.size }
-          : null;
-    } catch {
-      this.loadedStamp = null;
+      await writeFile(tmp, JSON.stringify(snapshot, null, 2) + "\n", { encoding: "utf8", flag: "wx" });
+      const tmpStat = await stat(tmp);
+      // Commit only while the lock is still ours. If the lock file
+      // was removed or replaced externally mid-hold, landing this
+      // rename could clobber another writer's work — abort instead
+      // and let the caller retry the whole operation.
+      const lockPath = `${this.filePath}.lock`;
+      let held: string | null = null;
+      try {
+        held = (await readFile(lockPath, "utf8")).trim();
+      } catch {
+        held = null;
+      }
+      if (this.heldToken === null || held !== this.heldToken) {
+        throw new Error(
+          `JsonStore: store lock ${lockPath} was lost during the write (the lock file was removed or replaced while the write was in flight) — the write was aborted rather than risk clobbering a concurrent writer; retry the operation`,
+        );
+      }
+      await rename(tmp, this.filePath);
+      this.records = structuredClone(snapshot);
+      // Adopt the stamp of the file now at the target path — but only
+      // when it is provably the file we just renamed there (same
+      // inode). A foreign write landing after our rename has a
+      // different stamp, so the cache can never adopt a foreign write's
+      // stamp for our own contents; in that case force a reload.
+      try {
+        const landed = await stat(this.filePath);
+        this.loadedStamp =
+          landed.ino === tmpStat.ino
+            ? { ino: landed.ino, ctimeMs: landed.ctimeMs, mtimeMs: landed.mtimeMs, size: landed.size }
+            : null;
+      } catch {
+        this.loadedStamp = null;
+      }
+    } finally {
+      // After a successful rename the temp path no longer exists;
+      // after an abort it is ours alone to remove.
+      await rm(tmp, { force: true }).catch(() => undefined);
     }
   }
 
@@ -202,14 +226,17 @@ export class JsonStore<T> {
 
   /**
    * Take the lockfile by creating it exclusively ("wx" fails if it
-   * already exists), writing our ownership token into it. Retries with
-   * a small jittered backoff; a lock older than LOCK_STALE_MS is
-   * treated as abandoned and broken. Returns the token.
+   * already exists), writing our ownership token into it. Retries
+   * with a small jittered backoff until the wait budget runs out.
+   * An existing lock is never removed or renamed, however old it
+   * looks: there is no atomic way to prove the lock inspected is
+   * the lock being removed, so stealing one can always take a
+   * successor's live lock instead. Returns the token.
    */
   private async acquireLock(): Promise<string> {
     const lockPath = `${this.filePath}.lock`;
     const token = `${process.pid}:${Date.now()}:${randomUUID()}`;
-    const deadline = Date.now() + LOCK_WAIT_MS;
+    const deadline = Date.now() + this.lockWaitMs;
     for (;;) {
       try {
         await writeFile(lockPath, `${token}\n`, { flag: "wx" });
@@ -217,42 +244,19 @@ export class JsonStore<T> {
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
       }
-      // Someone holds the lock. Break it if it looks abandoned — the
-      // holder may have crashed between acquiring and releasing.
-      let brokeStale = false;
-      try {
-        const held = await stat(lockPath);
-        if (Date.now() - held.mtimeMs > LOCK_STALE_MS) {
-          // Break by moving the stale lock aside, never by deleting
-          // the path outright: rename moves only the lock we actually
-          // saw, so a fresh lock another process took at the same path
-          // in the meantime is never destroyed under its holder.
-          const aside = `${lockPath}.stale-${token}`;
-          try {
-            await rename(lockPath, aside);
-            await rm(aside, { force: true });
-          } catch {
-            // Another waiter moved it first — either way it is gone.
-          }
-          brokeStale = true;
-        }
-      } catch {
-        brokeStale = true; // the holder released it mid-check — retry at once
-      }
-      if (brokeStale) continue;
       if (Date.now() >= deadline) break;
       await delay(LOCK_RETRY_MIN_MS + Math.random() * LOCK_RETRY_SPREAD_MS);
     }
     throw new Error(
-      `Could not acquire store lock ${lockPath} after ${LOCK_WAIT_MS / 1000}s of waiting — another process is holding it; if that process crashed, its lock is broken automatically once it is ${LOCK_STALE_MS / 1000}s old, so retrying is safe`,
+      `Could not acquire store lock ${lockPath} after ${this.lockWaitMs / 1000}s of waiting — another process holds it, or a crashed process left it behind. The store never removes a lock it does not own; if no writer is running, delete the lock file and retry`,
     );
   }
 
   /**
-   * Remove the lockfile — but only if it still holds OUR token. If our
-   * hold ever outlived LOCK_STALE_MS, another process may have broken
-   * the lock as stale and taken its own; that lock is theirs to
-   * release, and deleting it would let a third writer in mid-hold.
+   * Remove the lockfile — but only if it still holds OUR token. If
+   * the lock file was replaced externally mid-hold, the lock now at
+   * the path belongs to someone else; deleting it would let a third
+   * writer in during their hold.
    */
   private async releaseLock(token: string): Promise<void> {
     const lockPath = `${this.filePath}.lock`;
