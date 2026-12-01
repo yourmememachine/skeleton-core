@@ -142,6 +142,21 @@ Sharing one store file between the API and the CLI is safe by design:
   8-character prefixes it prints, because humans copy those. Prefix
   resolution is a CLI convenience, not part of the API contract.
 
+### The locking boundary, stated plainly
+
+The lockfile coordinates processes that cooperate through this
+store; it is a safeguard, not a fencing primitive. Ownership is
+checked by pathname and token before a write commits and before a
+lock is released, and a detected change aborts the write — but
+those checks are not atomic at the operating-system level, and the
+store does not claim to survive a hostile process deliberately
+racing its lock file. What it guarantees is narrower and honest:
+cooperating writers serialise, a lock is never stolen, a displaced
+write aborts rather than clobbering, and a crashed writer's lock is
+recovered by hand. A workload that needs stronger fencing needs an
+OS locking primitive or a real database — that trade is deliberate
+for a dependency-free local store.
+
 ## How Kiro was used
 
 This project was built spec-first in Kiro, and the artefacts are in the
