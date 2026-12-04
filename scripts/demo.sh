@@ -6,7 +6,8 @@
 # Builds the project, starts the REST API on a scratch port with a
 # throwaway data file, then proves the skeleton's claims end-to-end:
 # the CLI and the API share one data file with no integration code,
-# a second domain (notes) runs on the same core, and invalid input is
+# two further domains (notes, then stock) run on the same core, an
+# oversell is refused by the domain rule, and invalid input is
 # rejected as a clean 400. Every step asserts its result; the script
 # exits non-zero at the first failed claim and prints PASS lines as
 # it goes. Nothing outside the temp directory is touched.
@@ -19,6 +20,7 @@ BASE="http://127.0.0.1:${PORT}"
 WORK="$(mktemp -d)"
 export STORE_FILE="${WORK}/tasks.json"
 export NOTES_FILE="${WORK}/notes.json"
+export INVENTORY_FILE="${WORK}/inventory.json"
 export LOG_LEVEL="error"
 SERVER_PID=""
 
@@ -68,10 +70,19 @@ NOTES="$(node dist/app-three-notes/src/main.js list)"
 echo "${NOTES}" | grep -q "domain-agnostic" || fail "notes list missing the note"
 echo "PASS: notes CLI works end-to-end; the tasks file was never its business"
 
+step "A third domain — stock — on the same core, with a rule tasks never needed"
+node dist/app-four-inventory/src/main.js add demo-1 "Demo widget" --qty 3 >/dev/null || fail "stock add"
+SID="$(node dist/app-four-inventory/src/main.js list --json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s)[0].id.slice(0,8)))')"
+node dist/app-four-inventory/src/main.js adjust "${SID}" -3 >/dev/null || fail "stock sell-out"
+if node dist/app-four-inventory/src/main.js adjust "${SID}" -1 2>/dev/null; then
+  fail "oversell was allowed — stock went negative"
+fi
+echo "PASS: stock CLI works end-to-end; selling past zero is refused, stock never goes negative"
+
 step "Invalid input is a clean 400, not a crash"
 CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${BASE}/tasks" -H 'content-type: application/json' -d '{"title":""}')"
 [ "${CODE}" = "400" ] || fail "expected HTTP 400 for an empty title, got ${CODE}"
 echo "PASS: empty title rejected with HTTP 400"
 
 echo
-echo "DEMO PASS: two transports, one core, one shared file, a second domain, clean errors."
+echo "DEMO PASS: two transports, one core, one shared file, three domains, clean errors."

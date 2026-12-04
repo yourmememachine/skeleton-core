@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Skeleton Core — a lean TypeScript service skeleton proven by three apps: a REST API, a task CLI, and a notes CLI in a second domain.",
+  "description": "Skeleton Core — a lean TypeScript service skeleton proven by four apps across three domains: a REST API, a task CLI, a notes CLI, and a stock CLI.",
   "license": "MIT",
   "engines": { "node": ">=20" },
   "scripts": {

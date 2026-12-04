@@ -1,4 +1,4 @@
-# Skeleton Core — one lean foundation, three working apps
+# Skeleton Core — one lean foundation, four working apps
 
 **Kiroween 2026 · Skeleton Crew category.**
 
@@ -6,20 +6,25 @@ Every small service project starts by re-writing the same bones:
 config loading, logging, error handling, a data layer, an HTTP layer.
 Skeleton Core writes those bones **once**, properly — a lean TypeScript
 core you can read in one sitting — and then proves the skeleton carries
-real weight by standing **three applications** on it:
+real weight by standing **four applications** on it:
 
 - **`app-one-api/`** — a REST API (routes, JSON, status codes).
 - **`app-two-cli/`** — a terminal task manager (commands, flags, exit codes).
 - **`app-three-notes/`** — a notes CLI: a *different domain* (no task
   code at all) standing on the same infrastructure, added without
   changing the core.
+- **`app-four-inventory/`** — a stock CLI: a *third* domain, with a
+  rule neither earlier domain needed (stock can never go negative,
+  enforced inside the store's locked read-modify-write), also added
+  without changing the core.
 
 The two task apps drive the *same* domain service over the *same* data
 file; neither contains any business logic. Point them at one
 `STORE_FILE` and they share data live, in both directions, with zero
 integration code — that is the whole argument of the skeleton,
-demonstrated instead of claimed. The notes app makes the second half
-of the argument: the reuse is in the infrastructure, not the domain.
+demonstrated instead of claimed. The notes and stock apps make the
+second half of the argument: the reuse is in the infrastructure, not
+the domain.
 
 ## Who this is for
 
@@ -51,10 +56,11 @@ marked seam where it plugs in — no core redesign needed:
   interface (`createLogger` returns it; every module takes it as a
   dependency). A metrics-emitting implementation drops in at wiring
   time.
-- **Richer domains** — the two domains here (tasks, notes) are
+- **Richer domains** — the three domains here (tasks, notes, stock) are
   deliberately minimal: they exist to prove the core carries weight,
   not to be products. A real domain is a new service module plus a
-  transport wiring file, the same shape as `tasks.ts` and `notes.ts`.
+  transport wiring file, the same shape as `tasks.ts`, `notes.ts` and
+  `inventory.ts`.
 
 What the skeleton does not do is pretend these are solved. It keeps
 them out, names the seam, and keeps the bones readable.
@@ -64,7 +70,7 @@ them out, names the seam, and keeps the bones readable.
 ```bash
 npm install
 npm run build        # tsc → dist/
-npm test             # 70 tests: core units + all three apps' integration tests
+npm test             # 77 tests: core units + all four apps' integration tests
 npm run demo         # one-command proof: builds, boots the API, drives it
                      # with both CLIs against one shared file, asserts every claim
 
@@ -98,7 +104,7 @@ path so both apps point at the same file.
 | `config.ts` | Env config, validated once at startup, fail-fast messages. |
 | `logger.ts` | Structured JSON logging behind a swappable interface. |
 | `errors.ts` | `AppError` / `NotFoundError` / `ValidationError` — errors as values at boundaries. |
-| `store.ts` | JSON-file store: lockfile-serialised atomic writes; cache keyed on the file's stamp (inode, change time, mtime, size) so another process's writes are picked up live — even one that forces the mtime back. A write whose lock is taken over mid-hold aborts rather than clobbering the new owner. |
+| `store.ts` | JSON-file store: lockfile-serialised atomic writes; cache keyed on the file's stamp (inode, change time, mtime, size) so another process's writes are picked up live — even one that forces the mtime back. The lock is held as an open file and proven by identity (inode + token) before a write commits; a write whose lock is taken over mid-hold aborts rather than clobbering the new owner, and release renames the holder's own file aside before removing it, so a successor's lock is never the file deleted. |
 | `tasks.ts` | The domain service: the task model + all validation, shared by both apps. |
 | `http.ts` | Router on `node:http` — patterns with `:params`, JSON in/out, error→status mapping. |
 | `cli.ts` | argv parsing, subcommand dispatch, error→exit-code mapping. |
@@ -125,12 +131,19 @@ Sharing one store file between the API and the CLI is safe by design:
   path for a crashed writer's lock. Inside the lock, each write
   stages into its own uniquely named temp file and renames over the
   target, and read-modify-write operations reload first if the file
-  changed, so two processes cannot lose each other's updates. Before
-  committing, the writer re-checks that the lock is still its own:
-  if the lock file was removed or replaced externally mid-hold, the
-  write **aborts with an error** instead of landing on top of another
-  writer's work. Every part of that contract is covered by a
-  dedicated test.
+  changed, so two processes cannot lose each other's updates. The
+  holder keeps the lock file open for the whole hold, and before
+  committing it re-proves ownership by identity: the file at the
+  lock path must be the very file it created (same inode as the
+  open handle) and still carry its token. If the lock file was
+  removed or replaced externally mid-hold, the write **aborts with
+  an error** instead of landing on top of another writer's work.
+  Release is just as careful: the holder renames its lock file
+  aside under a name only it can pick, re-checks the moved file's
+  inode, and only then removes it — a successor's lock, which can
+  only exist at the path once the holder's file is gone, is never
+  the file that gets deleted. Every part of that contract is
+  covered by a dedicated test.
 - **Reads never lock.** They use the stamp-keyed cache (inode, change
   time, modification time, size): another process's committed write
   is picked up on the next read, and a rewrite crafted to keep the
@@ -145,17 +158,23 @@ Sharing one store file between the API and the CLI is safe by design:
 ### The locking boundary, stated plainly
 
 The lockfile coordinates processes that cooperate through this
-store; it is a safeguard, not a fencing primitive. Ownership is
-checked by pathname and token before a write commits and before a
-lock is released, and a detected change aborts the write — but
-those checks are not atomic at the operating-system level, and the
-store does not claim to survive a hostile process deliberately
-racing its lock file. What it guarantees is narrower and honest:
-cooperating writers serialise, a lock is never stolen, a displaced
-write aborts rather than clobbering, and a crashed writer's lock is
-recovered by hand. A workload that needs stronger fencing needs an
-OS locking primitive or a real database — that trade is deliberate
-for a dependency-free local store.
+store; it is a safeguard, not a fencing primitive. Two parts of the
+protocol are structural, not matters of timing: a lock is never
+stolen (a waiter only ever fails, it never removes), and a release
+can never delete a successor's lock (the holder removes only the
+file it provably created, moved aside by rename first). The commit
+check is a check, though — ownership is re-proven by inode and
+token immediately before the write lands, and a detected change
+aborts the write, but no pathname protocol can make that proof and
+the landing atomic at the operating-system level, and the store
+does not claim to survive a hostile process deliberately racing
+its lock file in that final instant. What it guarantees is
+narrower and honest: cooperating writers serialise, a lock is
+never stolen, a released lock is always the holder's own file, a
+displaced write aborts rather than clobbering, and a crashed
+writer's lock is recovered by hand. A workload that needs stronger
+fencing needs an OS locking primitive or a real database — that
+trade is deliberate for a dependency-free local store.
 
 ## How Kiro was used
 
@@ -196,6 +215,7 @@ skeleton-core/    the template: src/ + test/
 app-one-api/      proof app 1: REST API (src/app.ts router, src/main.ts wiring)
 app-two-cli/      proof app 2: task CLI
 app-three-notes/  proof app 3: notes CLI — a second domain on the same core
+app-four-inventory/ proof app 4: stock CLI — a third domain on the same core
 scripts/          demo.sh — the one-command evaluation demo (npm run demo)
 ```
 

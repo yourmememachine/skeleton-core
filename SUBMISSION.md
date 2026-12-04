@@ -4,7 +4,7 @@
 Skeleton Core
 
 ## Tagline
-One TypeScript skeleton, three apps — a REST API and a CLI sharing one core, one data file, zero integration code — plus a notes app, a second domain proving the reuse is in the infrastructure. *(Shortened from the fuller draft to fit Devpost's 200-character elevator-pitch limit.)*
+One TypeScript skeleton, four apps, three domains — a REST API and a CLI sharing one core, one data file, zero integration code — plus notes and stock apps proving the reuse is in the infrastructure. *(Shortened from the fuller draft to fit Devpost's 200-character elevator-pitch limit.)*
 
 ## Category
 Skeleton Crew
@@ -14,7 +14,7 @@ Skeleton Crew
 
 ## Description (features & functionality)
 
-Every small service project starts by re-writing the same bones: config loading, logging, error handling, a data layer, an HTTP layer. Skeleton Core writes those bones once, properly — a lean TypeScript core you can read in one sitting — and proves the skeleton carries real weight by standing three applications on it. It is for solo developers and small teams starting a Node service who want those bones without a framework's magic: no dependency-injection container, no ORM, no decorators — every module does one job and can be read in minutes.
+Every small service project starts by re-writing the same bones: config loading, logging, error handling, a data layer, an HTTP layer. Skeleton Core writes those bones once, properly — a lean TypeScript core you can read in one sitting — and proves the skeleton carries real weight by standing four applications across three domains on it. It is for solo developers and small teams starting a Node service who want those bones without a framework's magic: no dependency-injection container, no ORM, no decorators — every module does one job and can be read in minutes.
 
 **The core** (`skeleton-core/`) has one module per job: validated fail-fast config, structured JSON logging, an error contract (`AppError` → HTTP status or CLI exit code), an atomic JSON-file store, the domain service, an HTTP router on `node:http`, a CLI transport, and graceful shutdown. Runtime dependencies: none — pure Node standard library.
 
@@ -24,11 +24,13 @@ Every small service project starts by re-writing the same bones: config loading,
 
 **Proof app 3 — `app-three-notes`** is a notes CLI (`add`, `list`, `get`, `search`, `remove`) — a different domain with its own service and validation, built only on the core's infrastructure (store, config, logging, errors, CLI transport). The core did not change for it. That is the reuse claim tested where it matters: not a second transport for the same domain, but a second domain.
 
-**The demonstration that matters:** point both task apps at the same `STORE_FILE` and they share data live, in both directions — add a task in the terminal and it appears in the API; mark it done in the CLI and the API's filtered view changes; post through the API and the CLI lists it. The store's cache — keyed on the file's inode, change time, mtime and size — is what makes a second process's writes visible with no integration code and no database; it even catches a rewrite crafted to keep the same size and force the same mtime. Writers serialise on a token-verified lockfile, and a write whose lock is taken over mid-hold aborts instead of clobbering the new owner.
+**Proof app 4 — `app-four-inventory`** is a stock CLI (`add`, `list`, `get`, `adjust`, `remove`) — a third domain, again with its own service and validation and no core changes. It carries a rule neither earlier domain needed: stock can never go negative, enforced inside the store's locked read-modify-write, so two processes selling the last unit at the same moment cannot both succeed.
 
-70 automated tests cover the core units and all three apps end-to-end, including cross-app integration tests that share data in both directions, store stress tests (60 interleaved appends from two instances, zero lost), a forced-mtime rewrite detection test, a save-input snapshot-before-lock regression test, lock ownership and no-stealing tests, and a test that the notes app never touches a neighbouring tasks file.
+**The demonstration that matters:** point both task apps at the same `STORE_FILE` and they share data live, in both directions — add a task in the terminal and it appears in the API; mark it done in the CLI and the API's filtered view changes; post through the API and the CLI lists it. The store's cache — keyed on the file's inode, change time, mtime and size — is what makes a second process's writes visible with no integration code and no database; it even catches a rewrite crafted to keep the same size and force the same mtime. Writers serialise on a lockfile the holder keeps open and proves by identity (inode + token) before a write commits; a write whose lock is taken over mid-hold aborts instead of clobbering the new owner, and release renames the holder's own file aside before removing it, so a successor's lock is never the file that gets deleted.
 
-**Evaluate it in one command:** `npm install && npm run demo` — it builds, boots the API, drives it with both CLIs against one shared file, and asserts every claim above. Or manually: `npm test`, then `npm run start:api` in one terminal and `npm run start:cli -- list` in a second. Node 20+.
+77 automated tests cover the core units and all four apps end-to-end, including cross-app integration tests that share data in both directions, store stress tests (60 interleaved appends from two instances, zero lost), a forced-mtime rewrite detection test, a save-input snapshot-before-lock regression test, lock ownership, no-stealing and successor-lock-release tests, oversell-refusal tests for the stock domain, and tests that the notes and stock apps never touch neighbouring data files.
+
+**Evaluate it in one command:** `npm install && npm run demo` — it builds, boots the API, drives it with both CLIs against one shared file, runs the notes and stock domains on the same core, refuses an oversell live, and asserts every claim above. Or manually: `npm test`, then `npm run start:api` in one terminal and `npm run start:cli -- list` in a second. Node 20+.
 
 ## How Kiro was used
 

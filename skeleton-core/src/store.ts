@@ -3,16 +3,23 @@
 // crash mid-write can never corrupt the data file, and every write runs
 // under an exclusive lockfile so two processes sharing the file (the
 // API and the CLI) serialise instead of losing each other's updates.
-// The lockfile carries an ownership token: a holder only ever
-// removes a lock whose token is still its own, and a write commits
-// only after re-checking that the lock is still its — if the lock
-// file was removed or replaced externally mid-hold, the write aborts
-// instead of landing on top of another writer's work. The store
-// never steals a lock, however old it looks: pathname-based
-// filesystem operations offer no atomic "remove the lock I inspected"
-// step, so check-then-remove can always be raced by a successor's
-// fresh lock. A waiter whose budget runs out fails with an error
-// that explains how to recover a genuinely abandoned lock by hand.
+// The lockfile carries an ownership token, and the holder keeps the
+// lock file OPEN for the whole hold, so ownership is provable two
+// independent ways: the token written inside it, and the identity
+// (inode) of the very file the holder created, read back through the
+// open handle. A write commits only after re-checking both — if the
+// lock file was removed or replaced externally mid-hold, the write
+// aborts instead of landing on top of another writer's work.
+// Release never deletes by pathname. The holder renames the lock
+// file aside first — a rename moves exactly the file sitting at the
+// path in that instant, and no successor's lock can be sitting there
+// while the holder's own file still is — then confirms the moved
+// file's inode is the one it created, and only then removes it. A
+// successor's lock, which can only exist at the path once the
+// holder's file is gone, is therefore never the file that gets
+// removed. The store never steals a lock either, however old it
+// looks. A waiter whose budget runs out fails with an error that
+// explains how to recover a genuinely abandoned lock by hand.
 // Read-modify-write goes through mutate(): inside the lock the file's
 // stamp is re-checked and the contents reloaded if another process
 // rewrote them, so a change computed from stale in-memory records can
@@ -46,7 +53,8 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import { dirname } from "node:path";
 
 /**
@@ -70,6 +78,20 @@ interface FileStamp {
   size: number;
 }
 
+/**
+ * A held lock: the ownership token written into the lock file, the
+ * inode of the file this holder created, and the handle that keeps
+ * that file open for the whole hold. Identity is the pair (inode,
+ * token): an external replacement either lands on a different inode
+ * (a fresh file at the same path) or keeps the inode and changes the
+ * token (an in-place rewrite) — checking both catches each.
+ */
+interface HeldLock {
+  token: string;
+  ino: number;
+  handle: FileHandle;
+}
+
 export class JsonStore<T> {
   private records: T[] | null = null;
   private loadedStamp: FileStamp | null = null;
@@ -81,8 +103,8 @@ export class JsonStore<T> {
    * lockfile, as they should.
    */
   private readonly writeContext = new AsyncLocalStorage<boolean>();
-  /** Ownership token of the lock this instance currently holds, if any. */
-  private heldToken: string | null = null;
+  /** The lock this instance currently holds, if any. */
+  private heldLock: HeldLock | null = null;
 
   /**
    * @param lockWaitMs How long a write waits for the lock before
@@ -168,18 +190,25 @@ export class JsonStore<T> {
     try {
       await writeFile(tmp, JSON.stringify(snapshot, null, 2) + "\n", { encoding: "utf8", flag: "wx" });
       const tmpStat = await stat(tmp);
-      // Commit only while the lock is still ours. If the lock file
-      // was removed or replaced externally mid-hold, landing this
-      // rename could clobber another writer's work — abort instead
-      // and let the caller retry the whole operation.
+      // Commit only while the lock is still ours — proven by identity,
+      // not by content alone: the file at the lock path must be the
+      // very file this hold created (same inode as the open handle)
+      // AND still carry our token. If the lock file was removed or
+      // replaced externally mid-hold, landing this rename could
+      // clobber another writer's work — abort instead and let the
+      // caller retry the whole operation.
       const lockPath = `${this.filePath}.lock`;
-      let held: string | null = null;
-      try {
-        held = (await readFile(lockPath, "utf8")).trim();
-      } catch {
-        held = null;
+      let stillOurs = false;
+      if (this.heldLock !== null) {
+        try {
+          const atPath = await stat(lockPath);
+          const token = (await readFile(lockPath, "utf8")).trim();
+          stillOurs = atPath.ino === this.heldLock.ino && token === this.heldLock.token;
+        } catch {
+          stillOurs = false;
+        }
       }
-      if (this.heldToken === null || held !== this.heldToken) {
+      if (!stillOurs) {
         throw new Error(
           `JsonStore: store lock ${lockPath} was lost during the write (the lock file was removed or replaced while the write was in flight) — the write was aborted rather than risk clobbering a concurrent writer; retry the operation`,
         );
@@ -214,33 +243,42 @@ export class JsonStore<T> {
       );
     }
     await mkdir(dirname(this.filePath), { recursive: true });
-    const token = await this.acquireLock();
-    this.heldToken = token;
+    const held = await this.acquireLock();
+    this.heldLock = held;
     try {
       return await fn();
     } finally {
-      this.heldToken = null;
-      await this.releaseLock(token);
+      this.heldLock = null;
+      await this.releaseLock(held);
     }
   }
 
   /**
    * Take the lockfile by creating it exclusively ("wx" fails if it
-   * already exists), writing our ownership token into it. Retries
-   * with a small jittered backoff until the wait budget runs out.
-   * An existing lock is never removed or renamed, however old it
-   * looks: there is no atomic way to prove the lock inspected is
-   * the lock being removed, so stealing one can always take a
-   * successor's live lock instead. Returns the token.
+   * already exists) and KEEPING IT OPEN: the returned handle pins
+   * the created file's identity for the whole hold. The ownership
+   * token is written through the handle. Retries with a small
+   * jittered backoff until the wait budget runs out. An existing
+   * lock is never removed or renamed by a waiter, however old it
+   * looks: stealing one can always take a successor's live lock
+   * instead. Returns the held lock.
    */
-  private async acquireLock(): Promise<string> {
+  private async acquireLock(): Promise<HeldLock> {
     const lockPath = `${this.filePath}.lock`;
     const token = `${process.pid}:${Date.now()}:${randomUUID()}`;
     const deadline = Date.now() + this.lockWaitMs;
     for (;;) {
       try {
-        await writeFile(lockPath, `${token}\n`, { flag: "wx" });
-        return token;
+        const handle = await open(lockPath, "wx");
+        try {
+          await handle.writeFile(`${token}\n`, "utf8");
+          const st = await handle.stat();
+          return { token, ino: st.ino, handle };
+        } catch (err) {
+          await handle.close().catch(() => undefined);
+          await rm(lockPath, { force: true }).catch(() => undefined);
+          throw err;
+        }
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
       }
@@ -253,18 +291,38 @@ export class JsonStore<T> {
   }
 
   /**
-   * Remove the lockfile — but only if it still holds OUR token. If
-   * the lock file was replaced externally mid-hold, the lock now at
-   * the path belongs to someone else; deleting it would let a third
-   * writer in during their hold.
+   * Release the lock — without ever deleting a successor's file.
+   * The file at the lock path must first prove it is ours (same
+   * inode as the file this hold created, same token inside). It is
+   * then renamed aside under a name only this hold can pick: the
+   * rename moves exactly the file at the path in that instant, and
+   * while our file was there no successor could have created theirs
+   * at the same path, so the moved file can only be ours — its
+   * inode is re-checked after the move anyway, and only then is it
+   * removed. If the proof fails at any step (our lock was removed
+   * or replaced mid-hold), whatever sits at the path now belongs to
+   * someone else and is left strictly alone. The handle is closed
+   * in all cases.
    */
-  private async releaseLock(token: string): Promise<void> {
+  private async releaseLock(held: HeldLock): Promise<void> {
     const lockPath = `${this.filePath}.lock`;
     try {
-      const held = await readFile(lockPath, "utf8");
-      if (held.trim() === token) await rm(lockPath, { force: true });
+      const atPath = await stat(lockPath).catch(() => null);
+      if (atPath === null || atPath.ino !== held.ino) return;
+      const token = (await readFile(lockPath, "utf8")).trim();
+      if (token !== held.token) return;
+      const aside = `${lockPath}.releasing-${held.token}`;
+      await rename(lockPath, aside);
+      const moved = await stat(aside).catch(() => null);
+      if (moved !== null && moved.ino === held.ino) {
+        await rm(aside, { force: true });
+      }
+      // If the moved file is somehow not ours, it stays under its
+      // releasing name — visible, inert, and never silently deleted.
     } catch {
       // Lock already gone or unreadable — nothing of ours to remove.
+    } finally {
+      await held.handle.close().catch(() => undefined);
     }
   }
 

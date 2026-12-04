@@ -100,6 +100,43 @@ test("a lock taken over mid-hold aborts the write and leaves the new owner's loc
   assert.equal((await readFile(lock, "utf8")).trim(), foreign);
 });
 
+test("a successor lock created after an external removal survives the first holder's release", async () => {
+  const { store, file } = await tempStore();
+  await store.save([{ id: 1 }]);
+  const lock = `${file}.lock`;
+  const { readdir, rm } = await import("node:fs/promises");
+  const successor = "31337:0:successor-owner-token";
+  await assert.rejects(
+    () =>
+      store.mutate(async (all) => {
+        // An operator removes what they believe is a dead lock, and a
+        // successor process immediately takes the path with its own
+        // lock file — a DIFFERENT file (new inode), not a rewrite of
+        // ours. Our write must abort, and our release must leave the
+        // successor's lock exactly as it stands.
+        await rm(lock, { force: true });
+        await writeFile(lock, `${successor}\n`, { flag: "wx" });
+        return [...all, { id: 2 }];
+      }),
+    /store lock .* was lost during the write/,
+  );
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")) as unknown, [{ id: 1 }]);
+  assert.equal((await readFile(lock, "utf8")).trim(), successor);
+  // And no releasing graveyard files were left behind either.
+  const names = await readdir(dirname(file));
+  assert.deepEqual(names.filter((n) => n.includes("releasing")), []);
+});
+
+test("a clean release leaves no lock or graveyard files behind", async () => {
+  const { store, file } = await tempStore();
+  const { readdir } = await import("node:fs/promises");
+  await store.save([{ id: 1 }]);
+  await store.mutate((all) => [...all, { id: 2 }]);
+  const names = await readdir(dirname(file));
+  assert.deepEqual(names.filter((n) => n.includes(".lock")), []);
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")) as unknown, [{ id: 1 }, { id: 2 }]);
+});
+
 test("a foreign rewrite with identical size and forced identical mtime is still detected", async () => {
   const { store, file } = await tempStore();
   await store.save([{ id: 1 }]);

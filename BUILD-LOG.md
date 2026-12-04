@@ -257,3 +257,23 @@ the source before fixing:
 Verification: `npm test` — **70 tests, 70 pass, 0 fail** (69 + 1
 snapshot test; the stale-break test replaced by a never-stolen test)
 and `npm run demo` — DEMO PASS.
+
+## 2026-12-03 — Lock identity hardening + third domain
+
+- The lock holder now keeps the lock file open for the whole hold and
+  proves ownership by identity — the inode of the file it created,
+  read through the open handle, plus the token — before a write
+  commits. Release no longer deletes by pathname: the holder renames
+  its lock file aside, re-verifies the moved file's inode, and only
+  then removes it, so a successor's lock can never be the file a
+  release deletes. Two new tests pin the successor-lock release case
+  and the clean-release case.
+- `app-four-inventory` added: a stock CLI, a third domain on the same
+  core (no core changes for the app), with the never-negative stock
+  rule enforced inside the locked read-modify-write. Five integration
+  tests, including CLI subprocess runs and file isolation against the
+  tasks and notes files.
+- The demo gained a stock beat: add, sell out, and a refused oversell.
+
+Verification: `npm test` — **77 tests, 77 pass, 0 fail** and
+`npm run demo` — DEMO PASS (three domains).
