@@ -80,3 +80,39 @@ save() snapshots its input before the lock wait, a lock of any age
 is never stolen (waiters fail with recovery instructions), the
 mid-hold takeover abort, forced-mtime rewrite detection, and the
 20- and 60-append two-instance stress tests.
+
+## Third clean-clone run — 2026-12-03
+
+Recorded 2026-12-03 from a fresh clone of the public remote at
+commit `ff01a23e2e074a145954e5bc966fb258c2fd70bc` (the lock
+identity hardening plus the third-domain proof app), under the
+same conditions as the earlier runs: the clone installed its own
+dependencies and ran everything itself. This section is committed
+immediately after the run; the only change between the recorded
+commit and the commit adding this section is this file.
+
+```
+$ git clone https://github.com/yourmememachine/skeleton-core.git
+$ git rev-parse HEAD
+ff01a23e2e074a145954e5bc966fb258c2fd70bc
+
+$ npm install --no-audit --no-fund
+added 3 packages
+
+$ npm test
+ℹ tests 77
+ℹ pass 77
+ℹ fail 0
+(exit code 0)
+
+$ npm run demo
+DEMO PASS: two transports, one core, one shared file, three domains, clean errors.
+(exit code 0)
+```
+
+The suite now also covers the lock-identity protocol — a successor
+lock created after an external removal survives the first holder's
+release untouched, and a clean release leaves no lock or graveyard
+files — and the stock domain end-to-end, including the refused
+oversell and isolation from the tasks and notes files. The demo
+asserts the same oversell refusal live.
